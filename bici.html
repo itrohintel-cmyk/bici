@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bici BH - prueba</title>
+<!-- Protocolo tomado de qdomyos-zwift (QZ), iconceptbike.cpp, GPL-3.0 -->
+<style>
+body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:#111;color:#eee}
+button{font-size:20px;padding:14px 20px;margin:0 8px 8px 0;border:0;border-radius:10px;background:#2979ff;color:#fff}
+button:disabled{background:#444}
+#estado{margin:8px 0 14px;font-size:18px}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.c{background:#1e1e1e;border-radius:12px;padding:12px;text-align:center}
+.c b{display:block;font-size:52px}
+pre{background:#000;padding:10px;height:240px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all}
+</style></head><body>
+<button id="con">Conectar</button><button id="des" disabled>Desconectar</button><button id="cop">Copiar registro</button>
+<div id="estado">Antes de conectar: pedalea hasta que se encienda la pantalla del monitor.</div>
+<div class="g">
+<div class="c">Cadencia (rpm)<b id="cad">–</b></div><div class="c">Velocidad (km/h)<b id="vel">–</b></div>
+<div class="c">Vatios<b id="vat">–</b></div><div class="c">Calorías<b id="cal">–</b></div><div class="c">Tiempo<b id="tie">–</b></div>
+</div>
+<pre id="log"></pre>
+<script>
+const $=id=>document.getElementById(id), espera=ms=>new Promise(r=>setTimeout(r,ms));
+const hex=a=>[...a].map(x=>x.toString(16).padStart(2,'0').toUpperCase()).join(' ');
+const b=s=>Uint8Array.from(s.trim().split(/\s+/),x=>parseInt(x,16));
+const lista=ids=>ids.split(' ').map(i=>'55 '+i+' 01 ff').join(' ');
+// [trama, pausa en ms]
+const INICIO=[
+ [lista('0c bb 24 25 26 27 02 03 04 06 1f a0 b0 b2 b3 b4 b5 b6 b7 b8 b9 ba'),0],
+ [lista('0b 18 19 1a 1b'),2000],
+ ['55 17 01 01 55 b5 01 ff',2000],['55 17 01 01 55 b5 01 ff',500],
+ ['55 01 06 1e 00 3c 00 aa 00',600],['55 15 01 00',600],['55 11 01 01',600],
+ ['55 0a 01 01',600],['55 07 01 ff',600],['55 11 01 08',600]];
+const CONSULTA='55 17 01 01';
+let puerto,lector,escritor,vivo=false,buf=[],recibidos=0,sesion=0;
+function log(t){const l=$('log');l.textContent+=new Date().toLocaleTimeString()+' '+t+'\n';if(l.textContent.length>60000)l.textContent=l.textContent.slice(-40000);l.scrollTop=l.scrollHeight}
+function estado(t){$('estado').textContent=t;log(t)}
+async function enviar(s){const d=b(s);await escritor.write(d);log('TX '+hex(d))}
+function recibir(trozo){
+ recibidos+=trozo.length;log('RX '+hex(trozo));buf.push(...trozo);
+ while(buf.length){
+  const i=buf.indexOf(0x55); if(i<0){buf=[];return} if(i>0)buf.splice(0,i);
+  if(buf.length<3)return; const n=3+buf[2]; if(buf.length<n)return;
+  const t=buf.splice(0,n); if(n===16)pintar(t);
+ }
+}
+function pintar(t){
+ const u=i=>t[i]*256+t[i+1], s=u(3);
+ $('cad').textContent=t[13]; $('vel').textContent=(u(9)/100).toFixed(1);
+ $('vat').textContent=t[13]?u(14):0; $('cal').textContent=u(7);
+ $('tie').textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+}
+async function leer(){
+ const yo=sesion;
+ try{while(vivo&&yo===sesion){const {value,done}=await lector.read();if(done)break;recibir(value)}}
+ catch(e){log('Error de lectura: '+e.message)}
+ if(vivo&&yo===sesion){estado('Se ha cortado la conexión');cerrar()}
+}
+async function cerrar(){
+ vivo=false;sesion++;
+ try{await lector.cancel();lector.releaseLock()}catch(e){}
+ try{escritor.releaseLock()}catch(e){}
+ try{await puerto.close()}catch(e){}
+ $('con').disabled=false;$('des').disabled=true;
+ for(const i of ['cad','vel','vat','cal','tie'])$(i).textContent='–';
+}
+$('con').onclick=async()=>{
+ if(!('serial' in navigator)){estado('Este navegador o esta forma de abrir la página no permite el puerto serie. Ábrela en Chrome, desde una dirección https.');return}
+ let yo=-1;
+ try{
+  puerto=await navigator.serial.requestPort();
+  $('con').disabled=true;estado('Conectando…');
+  await puerto.open({baudRate:9600});
+  lector=puerto.readable.getReader();escritor=puerto.writable.getWriter();
+  vivo=true;yo=++sesion;buf=[];recibidos=0;$('des').disabled=false;leer();
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  estado('Enviando secuencia de arranque (unos 8 s)…');
+  for(const [trama,ms] of INICIO){if(yo!==sesion)return;await enviar(trama);await espera(ms)}
+  estado('Consultando. Pulsa Start en la bici y pedalea.');
+  let n=0;
+  while(yo===sesion){await enviar(CONSULTA);await espera(1000);if(yo===sesion&&++n===10&&!recibidos)estado('Conectado, pero la bici no contesta. ¿Está encendida la pantalla del monitor? Copia el registro y mándalo.')}
+ }catch(e){
+  if(yo!==-1&&yo!==sesion)return; // desconexión pedida por el usuario
+  estado('Error: '+e.message);await cerrar();
+ }
+};
+$('des').onclick=()=>{estado('Desconectado');cerrar()};
+$('cop').onclick=()=>navigator.clipboard.writeText($('log').textContent).then(()=>estado('Registro copiado'),()=>estado('No se ha podido copiar'));
+</script></body></html>
